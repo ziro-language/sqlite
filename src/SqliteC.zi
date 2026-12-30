@@ -1,0 +1,44 @@
+import Std.C.{CHandle, CLibrary, CName};
+
+// The functions of SQLite that the driver calls: https://sqlite.org/c3ref/funclist.html
+@CLibrary("sqlite3", linux: "libsqlite3.so.0", windows: "winsqlite3.dll",
+    missing: "SQLite is not installed. On Debian and Ubuntu: sudo apt install libsqlite3-0. On Fedora: sudo dnf install sqlite-libs.")
+class SqliteC {
+    @CName("sqlite3_libversion") public fn version(): string;
+    @CName("sqlite3_threadsafe") public fn threadsafe(): int32;
+    @CName("sqlite3_open_v2") public fn open(string path, Bytes db, int32 flags, string? system): int32;
+    @CName("sqlite3_close_v2") public fn close(CHandle db): int32;
+    @CName("sqlite3_extended_errcode") public fn code(CHandle db): int32;
+    @CName("sqlite3_errmsg") public fn message(CHandle db): string;
+    @CName("sqlite3_errstr") public fn meaning(int32 code): string;
+    @CName("sqlite3_changes") public fn changes(CHandle db): int32;
+    @CName("sqlite3_total_changes") public fn totalChanges(CHandle db): int32;
+    @CName("sqlite3_last_insert_rowid") public fn lastRowId(CHandle db): int;
+    @CName("sqlite3_get_autocommit") public fn autocommit(CHandle db): int32;
+
+    // sql and its rest end with a zero.
+    @CName("sqlite3_prepare_v2") public fn prepare(CHandle db, Bytes sql, int32 length, Bytes statement, Bytes rest): int32;
+    @CName("sqlite3_finalize") public fn finish(CHandle statement): int32;
+    @CName("sqlite3_reset") public fn reset(CHandle statement): int32;
+    @CName("sqlite3_clear_bindings") public fn clear(CHandle statement): int32;
+    @CName("sqlite3_step") public fn step(CHandle statement): int32;
+    @CName("sqlite3_stmt_readonly") public fn onlyReads(CHandle statement): int32;
+
+    @CName("sqlite3_bind_parameter_count") public fn parameters(CHandle statement): int32;
+    @CName("sqlite3_bind_null") public fn bindNull(CHandle statement, int32 at): int32;
+    @CName("sqlite3_bind_int64") public fn bindInt(CHandle statement, int32 at, int value): int32;
+    @CName("sqlite3_bind_double") public fn bindFloat(CHandle statement, int32 at, float value): int32;
+    // keep is -1: SQLite makes a copy at once.
+    @CName("sqlite3_bind_text") public fn bindText(CHandle statement, int32 at, Bytes text, int32 length, int keep): int32;
+    @CName("sqlite3_bind_blob") public fn bindBytes(CHandle statement, int32 at, Bytes data, int32 length, int keep): int32;
+
+    @CName("sqlite3_column_count") public fn columns(CHandle statement): int32;
+    @CName("sqlite3_column_name") public fn columnName(CHandle statement, int32 at): string?;
+    @CName("sqlite3_column_decltype") public fn columnType(CHandle statement, int32 at): string?;
+    @CName("sqlite3_column_type") public fn kindOf(CHandle statement, int32 at): int32;
+    @CName("sqlite3_column_int64") public fn intOf(CHandle statement, int32 at): int;
+    @CName("sqlite3_column_double") public fn floatOf(CHandle statement, int32 at): float;
+    @CName("sqlite3_column_text") public fn textOf(CHandle statement, int32 at): CHandle?;
+    @CName("sqlite3_column_blob") public fn bytesOf(CHandle statement, int32 at): CHandle?;
+    @CName("sqlite3_column_bytes") public fn lengthOf(CHandle statement, int32 at): int32;
+}

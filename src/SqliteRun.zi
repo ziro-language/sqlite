@@ -1,0 +1,10 @@
+// A statement while it runs. However it ends, a panic in the middle of the rows included, the statement and the turn to write
+// are free again.
+class SqliteRun implements Disposable {
+    SqliteConnection connection;
+    public SqliteStatement statement;
+
+    public constructor(this.connection, this.statement);
+
+    public fn dispose(): void { this.connection.done(this.statement); }
+}

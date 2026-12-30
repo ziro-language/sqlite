@@ -1,0 +1,312 @@
+import Std.C.CHandle;
+import Std.Db.{Column, Connection, DbError, Exec, Row, Rows, Sql};
+import Std.Reflect.{Value, ValueKind};
+import Std.Tasks.Tasks;
+import Std.Time.{Clock, DateTime};
+
+// One open connection. One task has it at a time.
+class SqliteConnection implements Connection {
+    static int BUSY = 5;
+    static int ROW = 100;
+    static int DONE = 101;
+
+    SqliteFile file;
+    CHandle db;
+    var bool closed = false;
+    // The settings of a connection count as writing for SQLite but write nothing, so they need no turn.
+    var bool settled = false;
+    // Whether it has the one turn to write.
+    var bool writes = false;
+    // Whether a transaction is open, and what SQLite ended it for before its COMMIT or ROLLBACK.
+    var bool inTransaction = false;
+    var string lost = "";
+    Map<string, SqliteStatement> statements = [:];
+
+    constructor(this.file, this.db);
+
+    public static fn open(SqliteFile file): Result<SqliteConnection, DbError> {
+        if (SqliteC::threadsafe() == 0) return Err(new DbError(21, "08001", "the system's SQLite was built for programs with one thread"));
+        Bytes place = new Bytes(8);
+        // 2: read and write, 4: make the file, 0x8000: no lock of its own, since one task has a connection at a time.
+        int code = SqliteC::open(file.path, place, 32774 as int32, null) as int;
+        CHandle? db = CHandle::from(place);
+        if (db == null) return Err(new DbError(7, "08001", "SQLite has no memory left"));
+        if (code != 0) {
+            string reason = SqliteC::message(db);
+            SqliteC::close(db);
+            return Err(new DbError(code, "08001", "cannot open the database ${file.path}: ${reason}"));
+        }
+        SqliteConnection made = new SqliteConnection(file, db);
+        match (made.settle()) {
+            Ok => { return Ok(made); }
+            Err(e) => {
+                made.close();
+                return Err(new DbError(e.code, e.state, "cannot open the database ${file.path}: ${e.detail}"));
+            }
+        }
+    }
+
+    // The settings that SQLite forgets with each connection; journal_mode alone stays in the file.
+    fn settle(): Result<void, DbError> {
+        if (this.file.path != ":memory:") {
+            Rows now = try this.query("PRAGMA journal_mode");
+            if (now.all().get(0).at(0).toString() != "wal") {
+                try this.takeTurn();
+                try this.query("PRAGMA journal_mode = WAL");
+            }
+        }
+        try this.query("PRAGMA foreign_keys = ON");
+        try this.query("PRAGMA synchronous = FULL");
+        this.settled = true;
+        return Ok();
+    }
+
+    public fn isOpen(): bool { return !this.closed; }
+
+    public fn close(): void {
+        if (this.closed) return;
+        this.forgetStatements();
+        SqliteC::close(this.db);
+        this.closed = true;
+        this.giveTurnBack();
+    }
+
+    public fn command(string text): Result<void, DbError> {
+        // BEGIN alone would find out at its first write that another program has written meanwhile, and fail then.
+        string asked = text == "START TRANSACTION" ? "BEGIN IMMEDIATE" : text;
+        if (text == "START TRANSACTION") {
+            try this.takeTurn();
+            this.lost = "";
+        }
+        try this.execute(Sql::raw(asked));
+        return Ok();
+    }
+
+    public fn query(Sql sql): Result<Rows, DbError> {
+        using (SqliteRun run = new SqliteRun(this, try this.ready(sql))) { return this.rowsOf(run.statement); }
+    }
+
+    public fn execute(Sql sql): Result<Exec, DbError> {
+        if (this.lost != "" && sql.text() == "ROLLBACK") {
+            this.lost = "";
+            return Ok(new Exec(0, 0));
+        }
+        int before = SqliteC::totalChanges(this.db) as int;
+        using (SqliteRun run = new SqliteRun(this, try this.ready(sql))) { try this.runThrough(run.statement); }
+        // SQLite still has the numbers of an earlier statement when this one changed nothing.
+        if (SqliteC::totalChanges(this.db) as int == before) return Ok(new Exec(0, 0));
+        int id = SqliteConnection::inserts(sql.text()) ? SqliteC::lastRowId(this.db) : 0;
+        return Ok(new Exec(SqliteC::changes(this.db) as int, id));
+    }
+
+    static fn inserts(string text): bool {
+        string t = text.trim();
+        string start = t.byteSlice(0, Int::min(8, t.byteLength())).toUpper();
+        return start.startsWith("INSERT") || start.startsWith("REPLACE") || (start.startsWith("WITH") && t.toUpper().contains("INSERT INTO"));
+    }
+
+    // ---- running ----
+
+    // The statement with its values, and the turn to write when it needs one.
+    fn ready(Sql sql): Result<SqliteStatement, DbError> {
+        if (this.closed) return Err(DbError::connection("the database is closed"));
+        if (this.lost != "") return Err(new DbError(4, "40000", "SQLite undid this transaction after an error (${this.lost}); nothing more can be done in it"));
+        SqliteStatement s = try this.prepared(sql.text());
+        List<Value> values = sql.parameters();
+        if (values.length() != s.parameters) return Err(new DbError(25, "07001", "the statement has ${s.parameters} places for values and got ${values.length()}"));
+        foreach (values as i => v) {
+            match (this.bind(s.handle, (i + 1) as int32, v)) {
+                Ok => { }
+                Err(e) => {
+                    SqliteC::clear(s.handle);
+                    return Err(e);
+                }
+            }
+        }
+        if (!s.onlyReads && this.settled) {
+            match (this.takeTurn()) {
+                Ok => { }
+                Err(e) => {
+                    SqliteC::clear(s.handle);
+                    return Err(e);
+                }
+            }
+        }
+        return Ok(s);
+    }
+
+    fn rowsOf(SqliteStatement s): Result<Rows, DbError> {
+        List<SqliteColumn> columns = [];
+        List<Row> rows = [];
+        bool any = try this.firstStep(s);
+        // Only now: with the first step SQLite reads the statement again when a table has changed.
+        foreach (0..(SqliteC::columns(s.handle) as int) as i) { columns.push(new SqliteColumn(s.handle, i)); }
+        List<Column> heads = columns.map(fn(SqliteColumn c) => new Column(c.name, "", c.type, true));
+        List<string> names = columns.map(fn(SqliteColumn c) => c.name);
+        var bool more = any;
+        while (more) {
+            List<Value> values = [];
+            foreach (columns as c) { values.push(try c.read()); }
+            rows.push(new Row(heads, values));
+            more = try this.step(s);
+        }
+        return Ok(new Rows(heads, rows));
+    }
+
+    fn runThrough(SqliteStatement s): Result<void, DbError> {
+        var bool more = try this.firstStep(s);
+        while (more) { more = try this.step(s); }
+        return Ok();
+    }
+
+    // Whether there is a row. While another program writes, tried again for 5 seconds.
+    fn firstStep(SqliteStatement s): Result<bool, DbError> {
+        var int code = SqliteC::step(s.handle) as int;
+        if ((code & 255) == SqliteConnection::BUSY && !this.inTransaction) {
+            int until = Clock::nanos() + 5000000000;
+            var int pause = 1;
+            while ((code & 255) == SqliteConnection::BUSY && Clock::nanos() < until) {
+                SqliteC::reset(s.handle);
+                if (!Tasks::sleep(pause)) return Err(DbError::connection("cancelled while another program had the database"));
+                pause = Int::min(pause * 2, 50);
+                code = SqliteC::step(s.handle) as int;
+            }
+        }
+        return this.outcome(code);
+    }
+
+    fn step(SqliteStatement s): Result<bool, DbError> { return this.outcome(SqliteC::step(s.handle) as int); }
+
+    fn outcome(int code): Result<bool, DbError> {
+        if (code == SqliteConnection::ROW) return Ok(true);
+        if (code == SqliteConnection::DONE) return Ok(false);
+        return Err(this.failure());
+    }
+
+    // After each statement: SQLite may drop what it read, and the turn to write is over unless a transaction goes on.
+    public fn done(SqliteStatement s): void {
+        SqliteC::reset(s.handle);
+        if (s.parameters > 0) SqliteC::clear(s.handle);
+        this.inTransaction = SqliteC::autocommit(this.db) == 0;
+        if (!this.inTransaction) this.giveTurnBack();
+    }
+
+    fn takeTurn(): Result<void, DbError> {
+        if (this.writes) return Ok();
+        if (this.file.turn.receiveWithin(5000) == null) {
+            if (Tasks::cancelled()) return Err(DbError::connection("cancelled while others wrote to the database"));
+            return Err(new DbError(5, "HY000", "another task has been writing to the database ${this.file.path} for 5 seconds; inside db.transaction, write through its tx, not through db"));
+        }
+        this.writes = true;
+        return Ok();
+    }
+
+    fn giveTurnBack(): void {
+        if (!this.writes) return;
+        this.writes = false;
+        match (this.file.turn.send(true)) { Ok => { } Err(e) => { } }
+    }
+
+    fn failure(): DbError {
+        int code = SqliteC::code(this.db) as int;
+        string reason = SqliteC::message(this.db);
+        // Some errors, such as a full disk, end a transaction at once. What came next in it would be stored on its own.
+        if (this.inTransaction && SqliteC::autocommit(this.db) != 0) this.lost = reason;
+        int kind = code & 255;
+        if (kind == SqliteConnection::BUSY || kind == 6) return new DbError(code, "HY000", "another program is writing to the database ${this.file.path}: ${reason}");
+        return new DbError(code, kind == 19 ? "23000" : "HY000", reason);
+    }
+
+    // ---- statements ----
+
+    fn prepared(string text): Result<SqliteStatement, DbError> {
+        SqliteStatement? known = this.statements.get(text);
+        if (known != null) return Ok(known);
+        if (this.statements.length() >= 128) this.forgetStatements();
+        int n = text.byteLength();
+        Bytes sql = new Bytes(n + 1);
+        Bytes::of(text).copyTo(sql, 0);
+        Bytes place = new Bytes(8);
+        Bytes rest = new Bytes(8);
+        if ((SqliteC::prepare(this.db, sql, (n + 1) as int32, place, rest) as int) != 0) return Err(this.failure());
+        CHandle? made = CHandle::from(place);
+        if (made == null) return Err(new DbError(1, "42000", "there is no statement in the SQL"));
+        CHandle? after = CHandle::from(rest);
+        if (after != null) {
+            if (SqliteConnection::says(after.text())) {
+                SqliteC::finish(made);
+                return Err(new DbError(1, "42000", "the SQL holds more than one statement; run them one after the other"));
+            }
+        }
+        SqliteStatement s = new SqliteStatement(made, SqliteC::parameters(made) as int, SqliteC::onlyReads(made) != 0);
+        this.statements.set(text, s);
+        return Ok(s);
+    }
+
+    // Whether there is anything but blanks, comments and ; in the text.
+    static fn says(string text): bool {
+        int n = text.byteLength();
+        var int i = 0;
+        while (i < n) {
+            int c = text.byteAt(i);
+            int next = i + 1 < n ? text.byteAt(i + 1) : 0;
+            if (c == 45 && next == 45) { while (i < n && text.byteAt(i) != 10) i++; }
+            else if (c == 47 && next == 42) {
+                i += 2;
+                while (i < n && !(text.byteAt(i) == 42 && i + 1 < n && text.byteAt(i + 1) == 47)) i++;
+                i += 2;
+            }
+            else if (c <= 32 || c == 59) i++;
+            else return true;
+        }
+        return false;
+    }
+
+    fn forgetStatements(): void {
+        foreach (this.statements.values() as s) SqliteC::finish(s.handle);
+        this.statements.clear();
+    }
+
+    // ---- values ----
+
+    fn bind(CHandle s, int32 at, Value v): Result<void, DbError> {
+        var int32 code = 0;
+        match (v.kind()) {
+            ValueKind::NULL => { code = SqliteC::bindNull(s, at); }
+            ValueKind::INT => { code = SqliteC::bindInt(s, at, v.asInt() ?? 0); }
+            ValueKind::BOOL => { code = SqliteC::bindInt(s, at, v.asBool() == true ? 1 : 0); }
+            ValueKind::FLOAT => {
+                float f = v.asFloat() ?? 0.0;
+                // SQLite would store it as NULL.
+                if (Float::isNaN(f)) return Err(new DbError(20, "22003", "SQLite cannot store the float NaN"));
+                code = SqliteC::bindFloat(s, at, f);
+            }
+            ValueKind::BYTES => {
+                Bytes b = v.asBytes() ?? new Bytes(0);
+                if (b.length() > 1000000000) return Err(SqliteConnection::tooLong());
+                code = SqliteC::bindBytes(s, at, b, b.length() as int32, -1);
+            }
+            _ => {
+                Bytes text = Bytes::of(SqliteConnection::textOf(v));
+                if (text.length() > 1000000000) return Err(SqliteConnection::tooLong());
+                code = SqliteC::bindText(s, at, text, text.length() as int32, -1);
+            }
+        }
+        if (code != 0) return Err(this.failure());
+        return Ok();
+    }
+
+    static fn tooLong(): DbError => new DbError(18, "22001", "SQLite stores at most a billion bytes in one value");
+
+    // Dates as SQLite's own functions write and read them, and a time always in UTC.
+    static fn textOf(Value v): string {
+        DateTime? when = v.asDateTime();
+        if (when == null) return v.toString();
+        DateTime utc = when.toUtc();
+        var string text = utc.format("Y-m-d H:i:s");
+        if (utc.nanosecond() == 0) return text;
+        var string part = utc.nanosecond().toString().padLeft(9, "0");
+        while (part.endsWith("0")) part = part.byteSlice(0, part.byteLength() - 1);
+        return text + "." + part;
+    }
+}

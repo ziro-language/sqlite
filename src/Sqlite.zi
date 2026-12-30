@@ -1,0 +1,42 @@
+import Std.Db.{Connection, Db, DbError};
+
+/// The SQLite driver for Std.Db. A database is one file, with no server to run: right for desktop programs, tools, tests and
+/// many websites.
+///
+/// ```zi
+/// Db db = try Sqlite::open("shop.db");
+/// ```
+///
+/// It calls the SQLite library of the system. Windows 10 and later have it; a Linux without it needs its package:
+/// sudo apt install libsqlite3-0.
+public class Sqlite {
+    /// Opens the database in this file, which is made when it is not there; its folder must be.
+    ///
+    /// Foreign keys are checked, and readers and a writer do not wait for each other (SQLite's WAL). For that, two files lie
+    /// beside the database until db.close(): shop.db-wal and shop.db-shm. They belong to it, also after a crash. To copy a
+    /// database that is in use, let SQLite do it: db.execute("VACUUM INTO 'copy.db'").
+    ///
+    /// One connection writes at a time. Tasks of this program take turns; when another program writes, a write waits up to 5
+    /// seconds and is then an Err. maxConnections is how many can read at the same time.
+    public static fn open(string path, int maxConnections = 10): Result<Db, DbError> {
+        if (path == ":memory:") return Sqlite::memory();
+        if (path == "") return Err(new DbError(14, "08001", "the database needs a file name"));
+        return Sqlite::pool(path, maxConnections);
+    }
+
+    /// A database in memory that is gone when the program ends, for tests. It has one connection: inside db.transaction, use
+    /// the tx that comes with it, since db would wait for the transaction's end.
+    public static fn memory(): Result<Db, DbError> { return Sqlite::pool(":memory:", 1); }
+
+    static fn pool(string path, int maxConnections): Result<Db, DbError> {
+        SqliteFile file = new SqliteFile(path);
+        // Opened once here, so that a wrong path is reported now and the first query finds the settings made.
+        if (path != ":memory:") {
+            SqliteConnection first = try SqliteConnection::open(file);
+            first.close();
+        }
+        return Ok(new Db(fn() => Sqlite::connect(file), maxConnections, "sqlite"));
+    }
+
+    static fn connect(SqliteFile file): Result<Connection, DbError> { return Ok(try SqliteConnection::open(file)); }
+}

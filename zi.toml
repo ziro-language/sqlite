@@ -1,0 +1,9 @@
+[package]
+name = "sqlite"
+version = "0.1.0"
+
+[compiler]
+requires = "0.12.0"
+
+[permissions]
+native = "calls the SQLite library of the system"

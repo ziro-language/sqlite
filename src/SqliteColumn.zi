@@ -1,0 +1,63 @@
+import Std.C.CHandle;
+import Std.Db.DbError;
+import Std.Reflect.Value;
+import Std.Time.{Date, DateTime, TimeZone};
+
+// One column of a result. SQLite knows only int, float, text and bytes; what the table calls the column says what is meant.
+class SqliteColumn {
+    CHandle statement;
+    int32 at;
+    public string name;
+    public string type;
+    SqliteMeaning meaning;
+
+    public constructor(CHandle statement, int at) {
+        this.statement = statement;
+        this.at = at as int32;
+        this.name = SqliteC::columnName(statement, this.at) ?? "";
+        this.type = SqliteC::columnType(statement, this.at) ?? "";
+        this.meaning = SqliteColumn::meaningOf(this.type.toUpper());
+    }
+
+    static fn meaningOf(string type): SqliteMeaning {
+        if (type.startsWith("BOOL") || type == "TINYINT(1)") return SqliteMeaning::BOOL;
+        if (type.startsWith("DATETIME") || type.startsWith("TIMESTAMP")) return SqliteMeaning::DATE_TIME;
+        if (type == "DATE") return SqliteMeaning::DATE;
+        if (type.startsWith("DEC") || type.startsWith("NUMERIC")) return SqliteMeaning::DECIMAL;
+        return SqliteMeaning::PLAIN;
+    }
+
+    // The value in the row the statement is at.
+    public fn read(): Result<Value, DbError> {
+        int kind = SqliteC::kindOf(this.statement, this.at) as int;
+        if (kind == 5) return Ok(Value::nullValue());
+        if (kind == 1) {
+            int n = SqliteC::intOf(this.statement, this.at);
+            if (this.meaning == SqliteMeaning::BOOL && (n == 0 || n == 1)) return Ok(Value::bool(n == 1));
+            return Ok(this.meaning == SqliteMeaning::DECIMAL ? Value::decimal(Decimal::fromInt(n)) : Value::int(n));
+        }
+        if (kind == 2 && this.meaning != SqliteMeaning::DECIMAL) return Ok(Value::float(SqliteC::floatOf(this.statement, this.at)));
+        if (kind == 4) return Ok(Value::bytes(this.bytes(SqliteC::bytesOf(this.statement, this.at))));
+        // A decimal column that holds a float gives its first 15 digits, which are those of the decimal that went in.
+        match (this.bytes(SqliteC::textOf(this.statement, this.at)).toString()) {
+            Ok(text) => { return Ok(this.meant(text, kind)); }
+            Err(e) => { return Err(new DbError(26, "22021", "the column '${this.name}' holds text that is not UTF-8")); }
+        }
+    }
+
+    fn bytes(CHandle? from): Bytes => from == null ? new Bytes(0) : from.read(SqliteC::lengthOf(this.statement, this.at) as int);
+
+    // A column that says DATE can still hold any text, which stays text then.
+    fn meant(string text, int kind): Value {
+        if (this.meaning == SqliteMeaning::DECIMAL) {
+            match (Decimal::parse(text)) { Ok(d) => { return Value::decimal(d); } Err(e) => { } }
+            // Such as 1e+20.
+            if (kind == 2) return Value::float(SqliteC::floatOf(this.statement, this.at));
+        }
+        if (this.meaning == SqliteMeaning::DATE_TIME) { match (DateTime::parse(text, TimeZone::utc())) { Ok(when) => { return Value::dateTime(when); } Err(e) => { } } }
+        if (this.meaning == SqliteMeaning::DATE) { if (text.byteLength() == 10) { match (DateTime::parse(text, TimeZone::utc())) { Ok(day) => { return Value::date(new Date(day.year(), day.month(), day.day())); } Err(e) => { } } } }
+        return Value::string(text);
+    }
+}
+
+enum SqliteMeaning: int { PLAIN, BOOL, DATE_TIME, DATE, DECIMAL }

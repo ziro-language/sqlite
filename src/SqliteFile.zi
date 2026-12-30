@@ -1,0 +1,14 @@
+import Std.Tasks.Channel;
+
+// A database as all connections of one pool know it.
+class SqliteFile {
+    public string path;
+    // SQLite lets one connection write at a time. Whoever writes takes the one thing in here, and the others wait for it as
+    // tasks do: their threads go on with other tasks.
+    public Channel<bool> turn = new Channel<bool>(1);
+
+    public constructor(string path) {
+        this.path = path;
+        match (this.turn.send(true)) { Ok => { } Err(e) => { } }
+    }
+}

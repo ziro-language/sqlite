@@ -1,0 +1,10 @@
+import Std.C.CHandle;
+
+// A statement SQLite has read, kept for the next time.
+class SqliteStatement {
+    public CHandle handle;
+    public int parameters;
+    public bool onlyReads;
+
+    public constructor(this.handle, this.parameters, this.onlyReads);
+}
