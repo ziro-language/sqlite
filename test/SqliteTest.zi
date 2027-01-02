@@ -301,3 +301,23 @@ fn aChangedTableIsReadAnew(): Result<void> {
     assertEquals("x", after.all().get(0).get("extra").toString());
     return Ok();
 }
+
+fn opensAndCloses(string path): Result<void> {
+    foreach (0..50 as i) {
+        Db db = try Sqlite::open(path);
+        Rows rows = try db.query("SELECT COUNT(*) FROM items");
+        db.close();
+    }
+    return Ok();
+}
+
+@Test
+fn openingWaitsForOthersThatOpenAndClose(): Result<void> {
+    return withFile("test-open.db", fn(db) {
+        db.close();
+        List<Task<string>> tasks = [];
+        foreach (0..6 as i) tasks.push(spawn said(fn() => opensAndCloses("test-open.db")));
+        foreach (tasks as task) assertEquals("", try task.wait());
+        return Ok();
+    });
+}

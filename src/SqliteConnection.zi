@@ -159,20 +159,27 @@ class SqliteConnection implements Connection {
         return Ok();
     }
 
-    // Whether there is a row. While another program writes, tried again for 5 seconds.
+    // Whether there is a row.
     fn firstStep(SqliteStatement s): Result<bool, DbError> {
-        var int code = SqliteC::step(s.handle) as int;
-        if ((code & 255) == SqliteConnection::BUSY && !this.inTransaction) {
-            int until = Clock::nanos() + 5000000000;
-            var int pause = 1;
-            while ((code & 255) == SqliteConnection::BUSY && Clock::nanos() < until) {
-                SqliteC::reset(s.handle);
-                if (!Tasks::sleep(pause)) return Err(DbError::connection("cancelled while another program had the database"));
-                pause = Int::min(pause * 2, 50);
-                code = SqliteC::step(s.handle) as int;
-            }
+        int code = SqliteC::step(s.handle) as int;
+        return this.outcome(try this.patiently(code, fn(): int {
+            SqliteC::reset(s.handle);
+            return SqliteC::step(s.handle) as int;
+        }));
+    }
+
+    // While another program has the database, tried again for 5 seconds.
+    fn patiently(int first, fn(): int again): Result<int, DbError> {
+        var int code = first;
+        if ((code & 255) != SqliteConnection::BUSY || this.inTransaction) return Ok(code);
+        int until = Clock::nanos() + 5000000000;
+        var int pause = 1;
+        while ((code & 255) == SqliteConnection::BUSY && Clock::nanos() < until) {
+            if (!Tasks::sleep(pause)) return Err(DbError::connection("cancelled while another program had the database"));
+            pause = Int::min(pause * 2, 50);
+            code = again();
         }
-        return this.outcome(code);
+        return Ok(code);
     }
 
     fn step(SqliteStatement s): Result<bool, DbError> { return this.outcome(SqliteC::step(s.handle) as int); }
@@ -228,7 +235,9 @@ class SqliteConnection implements Connection {
         Bytes::of(text).copyTo(sql, 0);
         Bytes place = new Bytes(8);
         Bytes rest = new Bytes(8);
-        if ((SqliteC::prepare(this.db, sql, (n + 1) as int32, place, rest) as int) != 0) return Err(this.failure());
+        // It looks into the file for this, and another program that opens or closes the database may hold that for a moment.
+        int code = try this.patiently(SqliteC::prepare(this.db, sql, (n + 1) as int32, place, rest) as int, fn(): int => SqliteC::prepare(this.db, sql, (n + 1) as int32, place, rest) as int);
+        if (code != 0) return Err(this.failure());
         CHandle? made = CHandle::from(place);
         if (made == null) return Err(new DbError(1, "42000", "there is no statement in the SQL"));
         CHandle? after = CHandle::from(rest);
